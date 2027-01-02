@@ -100,7 +100,6 @@ static int LP_time_limit_reached(double start_seconds,
 static MATRIX_TYPE LP_vector_get(Matrix *vector, int index);
 static MATRIX_TYPE LP_cost_get(Matrix *mat_C, int index);
 static Matrix *LP_vector_to_column(Matrix *vector, int length);
-static Matrix *LP_cost_basis(Matrix *mat_C, Matrix *basis);
 static int LP_find_identity_basis(Matrix *mat_A, Matrix *basis, MATRIX_TYPE tol);
 static int LP_find_pivot_basis(Matrix *mat_A, Matrix *basis, MATRIX_TYPE tol);
 static Matrix *LP_sample_columns(Matrix *mat_A, Matrix *basis);
@@ -152,7 +151,9 @@ static M_LP_struct *LP_simplex_core(Matrix *mat_A, Matrix *mat_B, Matrix *mat_C,
                                     MATRIX_TYPE time_limit_seconds,
                                     MATRIX_TYPE gap_limit,
                                     const char *progress_name,
-                                    int print_basis_error);
+                                    int print_basis_error,
+                                    MATRIX_TYPE precomputed_tol,
+                                    int basis_is_identity_known);
 
 int LP_free(M_LP_struct* _LP_){
     if (_LP_ == NULL) {
@@ -300,18 +301,6 @@ static Matrix *LP_vector_to_column(Matrix *vector, int length) {
     }
     for (i = 0; i < length; i++) {
         result->data[i] = LP_vector_get(vector, i);
-    }
-    return result;
-}
-
-static Matrix *LP_cost_basis(Matrix *mat_C, Matrix *basis) {
-    Matrix *result = M_Zeros(1, basis->column);
-    int i;
-    if (result == NULL) {
-        return NULL;
-    }
-    for (i = 0; i < basis->column; i++) {
-        result->data[i] = LP_cost_get(mat_C, (int)basis->data[i]);
     }
     return result;
 }
@@ -650,16 +639,17 @@ static Matrix *LP_make_phase_one_basis(Matrix *mat_A, Matrix *mat_b,
         basis->data[row] = n + row;
     }
 
+    phase_tol = LP_tolerance(phase_A, mat_b, phase_c);
     phase_lp = LP_simplex_core(phase_A, mat_b, phase_c, basis,
                                NULL, NULL,
                                progress_interval, start_seconds,
                                time_limit_seconds, gap_limit,
-                               "LP-PHASE-I", 0);
+                               "LP-PHASE-I", 0, phase_tol, 1);
     if (phase_lp == NULL) {
         goto PHASE_ONE_END;
     }
     *phase_status = phase_lp->OPT_STATUS;
-    phase_tol = 100 * LP_tolerance(phase_A, mat_b, phase_c);
+    phase_tol = 100 * phase_tol;
     if (phase_tol < 1e-8) {
         phase_tol = 1e-8;
     }
@@ -825,24 +815,25 @@ static int LP_recompute_delta(Matrix *mat_C, Matrix *basis,
                               Matrix *A_bar, Matrix *b_bar,
                               Matrix **delta, MATRIX_TYPE *values_opt,
                               MATRIX_TYPE tol) {
-    Matrix *c_base = NULL;
-    Matrix *c_base_A = NULL;
     Matrix *new_delta = NULL;
-    int col;
-    c_base = LP_cost_basis(mat_C, basis);
-    if (c_base == NULL) {
+    int row, col;
+    int rows = A_bar->row;
+    int cols = A_bar->column;
+    new_delta = M_Zeros(1, cols);
+    if (new_delta == NULL) {
         return 0;
     }
-    c_base_A = M_mul(c_base, A_bar);
-    new_delta = M_Zeros(1, A_bar->column);
-    if ((c_base == NULL) || (c_base_A == NULL) || (new_delta == NULL)) {
-        M_free(c_base);
-        M_free(c_base_A);
-        M_free(new_delta);
-        return 0;
+    for (row = 0; row < rows; row++) {
+        MATRIX_TYPE c_b = LP_cost_get(mat_C, (int)basis->data[row]);
+        if (c_b != 0) {
+            const MATRIX_TYPE *a_row = A_bar->data + (size_t)row * (size_t)cols;
+            for (col = 0; col < cols; col++) {
+                new_delta->data[col] += c_b * a_row[col];
+            }
+        }
     }
-    for (col = 0; col < A_bar->column; col++) {
-        new_delta->data[col] = LP_cost_get(mat_C, col) - c_base_A->data[col];
+    for (col = 0; col < cols; col++) {
+        new_delta->data[col] = LP_cost_get(mat_C, col) - new_delta->data[col];
         if (fabs(new_delta->data[col]) <= tol) {
             new_delta->data[col] = 0;
         }
@@ -850,8 +841,6 @@ static int LP_recompute_delta(Matrix *mat_C, Matrix *basis,
     *values_opt = LP_basis_objective(mat_C, basis, b_bar, b_bar->row);
     M_free(*delta);
     *delta = new_delta;
-    M_free(c_base);
-    M_free(c_base_A);
     return 1;
 }
 
@@ -1222,7 +1211,7 @@ M_LP_struct * LP_simplex_method_with_options(Matrix* mat_A,Matrix* mat_B,
                                  NULL, NULL,
                                  progress_interval, start_seconds,
                                  time_limit_seconds, gap_limit,
-                                 "LP-SIMPLEX", 0);
+                                 "LP-SIMPLEX", 0, 0, 0);
         if ((result != NULL) && (result->OPT_STATUS != LP_STATUS_INFEASIBLE)) {
             M_free(A_normalized);
             M_free(b_normalized);
@@ -1264,7 +1253,7 @@ M_LP_struct * LP_simplex_method_with_options(Matrix* mat_A,Matrix* mat_B,
                              phase_A_bar, phase_b_bar,
                              progress_interval, start_seconds,
                              time_limit_seconds, gap_limit,
-                             "LP-SIMPLEX", 1);
+                             "LP-SIMPLEX", 1, 0, 0);
     M_free(phase_basis);
     M_free(phase_A_bar);
     M_free(phase_b_bar);
@@ -1282,7 +1271,9 @@ static M_LP_struct *LP_simplex_core(Matrix *mat_A, Matrix *mat_B, Matrix *mat_C,
                                     MATRIX_TYPE time_limit_seconds,
                                     MATRIX_TYPE gap_limit,
                                     const char *progress_name,
-                                    int print_basis_error){/*
+                                    int print_basis_error,
+                                    MATRIX_TYPE precomputed_tol,
+                                    int basis_is_identity_known){/*
  * Simplex method for:
  *     max c*x
  *     s.t. A*x = b, x >= 0
@@ -1317,7 +1308,7 @@ static M_LP_struct *LP_simplex_core(Matrix *mat_A, Matrix *mat_B, Matrix *mat_C,
 
     base_num = mat_A->row;
     variable_num = mat_A->column;
-    tol = LP_tolerance(mat_A, mat_B, mat_C);
+    tol = (precomputed_tol > 0) ? precomputed_tol : LP_tolerance(mat_A, mat_B, mat_C);
     if (initial_basis != NULL) {
         if ((initial_basis->row != 1) || (initial_basis->column != base_num)) {
             return NULL;
@@ -1355,7 +1346,7 @@ static M_LP_struct *LP_simplex_core(Matrix *mat_A, Matrix *mat_B, Matrix *mat_C,
         }
         A_bar = Matrix_copy(initial_A_bar);
         b_bar = Matrix_copy(initial_b_bar);
-    } else if (LP_basis_is_identity(mat_A, basis, tol)) {
+    } else if (basis_is_identity_known || LP_basis_is_identity(mat_A, basis, tol)) {
         A_bar = Matrix_copy(mat_A);
         b_bar = Matrix_copy(b_col);
     } else {
@@ -1413,11 +1404,15 @@ static M_LP_struct *LP_simplex_core(Matrix *mat_A, Matrix *mat_B, Matrix *mat_C,
         }
 
         {
-            MATRIX_TYPE max_delta = LP_max_reduced_cost(delta);
+            int need_progress = (progress_interval > 0) &&
+                ((Counter == 0) || (Counter % progress_interval == 0));
+            MATRIX_TYPE max_delta = 0;
             entering = LP_select_entering(delta, tol,
                                           degenerate_counter >= LP_DEGENERATE_PIVOT_LIMIT);
-            if ((progress_interval > 0) &&
-                ((Counter == 0) || (Counter % progress_interval == 0))) {
+            if (need_progress || ((entering >= 0) && (gap_limit > 0))) {
+                max_delta = LP_max_reduced_cost(delta);
+            }
+            if (need_progress) {
                 printf("[%s] iter=%d obj=%.10g max_delta=%.3g entering=%d pricing=%s\n",
                        progress_name, Counter, values_opt,
                        max_delta, entering,
@@ -1465,10 +1460,15 @@ static M_LP_struct *LP_simplex_core(Matrix *mat_A, Matrix *mat_B, Matrix *mat_C,
             } else {
                 degenerate_counter = 0;
             }
-            for (col = 0; col < variable_num; col++) {
-                A_bar->data[leaving * variable_num + col] /= pivot;
+            if (pivot != 1) {
+                MATRIX_TYPE *pivot_row = A_bar->data + (size_t)leaving * (size_t)variable_num;
+                for (col = 0; col < variable_num; col++) {
+                    if (pivot_row[col] != 0) {
+                        pivot_row[col] /= pivot;
+                    }
+                }
+                b_bar->data[leaving] /= pivot;
             }
-            b_bar->data[leaving] /= pivot;
             {
                 MATRIX_TYPE delta_entering = delta->data[entering];
                 for (col = 0; col < variable_num; col++) {

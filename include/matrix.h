@@ -210,7 +210,10 @@ static MATRIX_TYPE M_fro_norm_raw(Matrix *_mat) {
     }
     size = _mat->row * _mat->column;
     for (i = 0; i < size; i++) {
-        norm = hypot(norm, _mat->data[i]);
+        MATRIX_TYPE value = _mat->data[i];
+        if (value != 0) {
+            norm = hypot(norm, value);
+        }
     }
     return norm;
 }
